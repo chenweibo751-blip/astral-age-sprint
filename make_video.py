@@ -1,455 +1,340 @@
 #!/usr/bin/env python3
-"""ASTRAL AGE - pilot generator.
-Renders a 60s vertical 80s New Age space-magic fantasy pilot entirely in code:
-nebula skies, chrome geometry, glowing runes, a hooded traveller who opens
-and closes the piece, and a synthesized synth-pad score. No borrowed assets.
-Output: video.mp4 (H.264 + AAC) beside this file.
+"""ASTRAL AGE - pilot episode generator (v2).
+
+The four key paintings in assets/ (hero, gate, portal, finale) were made
+for this entry with a generative image model from original prompts (the
+hooded star-wizard, ringed planet, rune gate, vortex portal, chrome
+spire city); everything else is this program: eight scenes composited
+from those paintings with camera moves (push-in, pull-back, pan),
+parallax starfields, rising light-dust, rune-ring transitions, chrome
+title typography, film grain and vignette, plus a synthesized synth-pad
+score. Output: video.mp4 (60s, 720x1280, H.264 + AAC) beside this file.
 """
-import math, os, random, subprocess, sys, wave
+import colorsys, math, os, subprocess, wave
 import numpy as np
-from PIL import Image, ImageDraw, ImageFilter, ImageFont
+from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont
 
-W, H, FPS, DUR = 540, 960, 15, 60
-HERE = os.path.dirname(os.path.abspath(__file__))
-rng = random.Random(1984)
+W, H, FPS, DUR = 720, 1280, 24, 60.0
+SCENES, SEG = 8, DUR / 8
+ROOT = os.path.dirname(os.path.abspath(__file__))
+FB = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+FS = "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf"
 
-def font(size, bold=True):
-    paths = ["/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if bold
-             else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-             "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"]
-    for p in paths:
-        if os.path.exists(p):
-            return ImageFont.truetype(p, size)
-    return ImageFont.load_default()
+def asset(name):
+    return Image.open(os.path.join(ROOT, "assets", name)).convert("RGB")
 
-# ---------- sky ----------
-def nebula(palette, seed):
-    """Layered value-noise nebula over a vertical gradient, plus stars."""
-    r = np.random.default_rng(seed)
-    y = np.linspace(0, 1, H)[:, None]
-    top, mid, bot = [np.array(c, float) for c in palette[:3]]
-    img = np.where(y < .55, top + (mid - top) * (y / .55),
-                   mid + (bot - mid) * ((y - .55) / .45))
-    img = np.tile(img[:, None, :], (1, W, 1))
-    for scale, amp, tint in [(6, .55, palette[3]), (12, .4, palette[4]),
-                             (24, .28, palette[3]), (48, .16, (255, 255, 255))]:
-        small = r.random((scale * 2, scale)).astype(np.float32)
-        up = np.array(Image.fromarray((small * 255).astype(np.uint8))
-                      .resize((W, H), Image.BICUBIC), float) / 255.0
-        up = np.clip((up - .45) * 2.2, 0, 1) ** 1.6
-        img += up[:, :, None] * amp * np.array(tint, float)[None, None, :]
-    out = Image.fromarray(np.clip(img, 0, 255).astype(np.uint8))
-    d = ImageDraw.Draw(out)
-    for _ in range(420):
-        x, yy = rng.uniform(0, W), rng.uniform(0, H * .92)
-        s = rng.choice([1, 1, 1, 2, 2, 3])
-        c = rng.choice([(255, 255, 255), (190, 225, 255), (255, 225, 190)])
-        d.ellipse([x, yy, x + s, yy + s], fill=c)
-        if s == 3:
-            d.line([x - 5, yy + 1, x + 8, yy + 1], fill=(160, 190, 230))
-            d.line([x + 1, yy - 5, x + 1, yy + 8], fill=(160, 190, 230))
-    return out
+def crop_frac(img, box):
+    w, h = img.size
+    return img.crop((int(box[0] * w), int(box[1] * h), int(box[2] * w), int(box[3] * h)))
 
-PALETTES = [
-    [(8, 4, 38), (44, 16, 92), (10, 30, 66), (120, 60, 200), (30, 170, 220)],
-    [(4, 10, 44), (16, 60, 96), (40, 10, 70), (40, 200, 210), (140, 80, 230)],
-    [(26, 4, 48), (92, 20, 96), (16, 8, 54), (230, 90, 180), (90, 120, 255)],
-    [(6, 16, 52), (20, 84, 110), (52, 22, 84), (60, 220, 190), (200, 120, 255)],
-    [(30, 6, 60), (110, 30, 110), (10, 40, 80), (255, 140, 90), (120, 90, 255)],
-    [(4, 14, 40), (24, 52, 104), (64, 20, 80), (90, 180, 255), (255, 170, 110)],
-    [(10, 4, 44), (60, 18, 110), (8, 44, 70), (170, 90, 255), (60, 230, 200)],
-    [(20, 10, 56), (120, 44, 90), (24, 60, 96), (255, 180, 90), (150, 110, 255)],
-]
-SKIES = [nebula(p, 100 + i) for i, p in enumerate(PALETTES)]
+def grade(img, hue=0.0, sat=1.12, bright=1.03):
+    if hue:
+        hsv = img.convert("HSV")
+        arr = np.asarray(hsv).astype(np.int16)
+        arr[..., 0] = (arr[..., 0] + int(hue * 255)) % 256
+        img = Image.fromarray(arr.astype(np.uint8), "HSV").convert("RGB")
+    img = ImageEnhance.Color(img).enhance(sat)
+    return ImageEnhance.Brightness(img).enhance(bright)
 
-def glow(base, draw_fn, blur=9):
-    layer = Image.new("RGB", (W, H), (0, 0, 0))
-    draw_fn(ImageDraw.Draw(layer))
-    return Image.fromarray(np.clip(
-        np.array(base, float) + np.array(layer.filter(
-            ImageFilter.GaussianBlur(blur)), float) * 1.15, 0, 255).astype(np.uint8))
-
-def chrome_text(img, xy, text, size, anchor="mm", tracking=6):
-    """80s chrome lettering: dark outline, silver-blue gradient face."""
-    f = font(size)
-    tmp = Image.new("L", (W, size * 2), 0)
-    d = ImageDraw.Draw(tmp)
-    widths = [d.textlength(ch, font=f) for ch in text]
-    total = sum(widths) + tracking * (len(text) - 1)
-    x = (W - total) / 2
+# ---------- chrome typography ----------
+def chrome_text(base, center, text, size, tracking=8):
+    f = ImageFont.truetype(FB, size)
+    widths = [f.getlength(ch) + tracking for ch in text]
+    tw = sum(widths) - tracking
+    mask = Image.new("L", (int(tw) + 60, size * 2), 0)
+    md = ImageDraw.Draw(mask)
+    x = 30
     for ch, wch in zip(text, widths):
-        d.text((x, size), ch, font=f, fill=255, anchor="lm")
-        x += wch + tracking
-    grad = np.zeros((size * 2, W, 3), float)
-    stops = [(0, (240, 248, 255)), (.42, (150, 190, 235)), (.5, (40, 60, 110)),
-             (.58, (190, 225, 255)), (1, (90, 130, 200))]
-    for yy in range(size * 2):
-        t = yy / (size * 2)
+        md.text((x, size), ch, font=f, fill=255, anchor="lm")
+        x += wch
+    stops = [(0.0, (255, 255, 255)), (0.28, (170, 238, 255)), (0.46, (45, 95, 215)),
+             (0.54, (14, 8, 58)), (0.66, (255, 92, 222)), (0.84, (255, 196, 128)),
+             (1.0, (255, 255, 255))]
+    grad = np.zeros((mask.height, mask.width, 3), np.uint8)
+    for i in range(mask.height):
+        t = i / mask.height
         for (t0, c0), (t1, c1) in zip(stops, stops[1:]):
             if t0 <= t <= t1:
-                grad[yy, :, :] = np.array(c0) + (np.array(c1) - np.array(c0)) * (t - t0) / (t1 - t0)
-    mask = np.array(tmp) / 255.0
-    out = np.array(img, float)
-    y0 = int(xy[1] - size)
-    sl = out[y0:y0 + size * 2]
-    out[y0:y0 + size * 2] = sl * (1 - mask[:, :, None]) + grad * mask[:, :, None]
-    img = Image.fromarray(np.clip(out, 0, 255).astype(np.uint8))
-    d = ImageDraw.Draw(img)
-    x = (W - total) / 2
-    for ch, wch in zip(text, widths):
-        d.text((x, xy[1]), ch, font=f, anchor="lm",
-               stroke_width=2, stroke_fill=(10, 16, 48))
-        x += wch + tracking
-    return img
-
-# ---------- the traveller ----------
-def traveller(d, cx, ground, hgt, cloak=(16, 12, 44), rim=(120, 220, 255),
-              staff=True, raise_arm=0.0, walk=0.0):
-    """Hooded traveller silhouette with a glowing rim and crystal staff."""
-    u = hgt / 100.0
-    bob = math.sin(walk * 6.28) * 1.6 * u if walk else 0
-    top = ground - hgt + bob
-    sway = math.sin(walk * 6.28) * 3 * u if walk else 0
-    # cloak: flowing bell shape
-    pts = [(cx - 26 * u + sway, ground), (cx - 15 * u, top + 34 * u),
-           (cx - 11 * u, top + 12 * u), (cx, top - 2 * u),
-           (cx + 11 * u, top + 12 * u), (cx + 15 * u, top + 34 * u),
-           (cx + 26 * u - sway, ground),
-           (cx + 10 * u, ground - 4 * u), (cx, ground - 1 * u),
-           (cx - 10 * u, ground - 4 * u)]
-    d.polygon(pts, fill=cloak)
-    d.line(pts[:7], fill=rim, width=max(2, int(2.2 * u)))
-    # hood + shadowed face + two star eyes
-    d.ellipse([cx - 13 * u, top, cx + 13 * u, top + 30 * u], fill=cloak,
-              outline=rim, width=max(2, int(2 * u)))
-    d.ellipse([cx - 8.5 * u, top + 6 * u, cx + 8.5 * u, top + 26 * u],
-              fill=(4, 2, 14))
-    for sgn in (-1, 1):
-        ex = cx + sgn * 4 * u
-        d.ellipse([ex - 1.6 * u, top + 15 * u, ex + 1.6 * u, top + 18 * u],
-                  fill=(190, 240, 255))
-    # sash + clasp
-    d.line([cx - 12 * u, top + 40 * u, cx + 12 * u, top + 52 * u],
-           fill=(200, 90, 220), width=max(2, int(3.4 * u)))
-    d.ellipse([cx - 3 * u, top + 33 * u, cx + 3 * u, top + 39 * u],
-              fill=(255, 210, 110), outline=(255, 255, 255))
-    if staff:
-        hx = cx + 20 * u
-        hy = top + 46 * u - raise_arm * 30 * u
-        d.line([hx, ground - 2 * u, hx + raise_arm * 8 * u, hy - 34 * u],
-               fill=(70, 50, 30), width=max(2, int(3 * u)))
-        gx, gy = hx + raise_arm * 8 * u, hy - 40 * u
-        d.polygon([(gx, gy - 11 * u), (gx + 6 * u, gy), (gx, gy + 11 * u),
-                   (gx - 6 * u, gy)], fill=(140, 240, 255),
-                  outline=(255, 255, 255))
-    return top
-
-def rune_glyph(d, x, y, s, seed, color):
-    """Hand-drawn angular rune: a stem with seeded branch strokes."""
-    r = random.Random(seed)
-    d.line([x, y - s, x, y + s], fill=color, width=3)
-    for _ in range(2 + seed % 2):
-        yy = y - s + r.uniform(0, 1.4) * s
-        d.line([x, yy, x + r.choice([-1, 1]) * s * .75,
-                yy + r.choice([-1, 1]) * s * .6], fill=color, width=3)
-
-def rune_ring(d, cx, cy, r, t, color=(140, 235, 255), size=26, n=16, spin=1):
-    d.ellipse([cx - r, cy - r, cx + r, cy + r], outline=color, width=2)
-    d.ellipse([cx - r * .84, cy - r * .84, cx + r * .84, cy + r * .84],
-              outline=color, width=1)
-    for i in range(n):
-        a = t * spin + i * 2 * math.pi / n
-        x, y = cx + math.cos(a) * r * .92, cy + math.sin(a) * r * .92
-        rune_glyph(d, x, y, size * .42, i * 7 + 3, color)
-
-def chrome_poly(d, pts, light=(225, 240, 255), mid=(110, 150, 205),
-                dark=(38, 56, 104)):
-    """Faceted chrome solid: fan triangles shaded by angle."""
-    cx = sum(p[0] for p in pts) / len(pts)
-    cy = sum(p[1] for p in pts) / len(pts)
-    for i in range(len(pts)):
-        p, q = pts[i], pts[(i + 1) % len(pts)]
-        a = math.atan2((p[1] + q[1]) / 2 - cy, (p[0] + q[0]) / 2 - cx)
-        s = .5 + .5 * math.cos(a + 2.2)
-        c = tuple(int(dark[k] + (light[k] - dark[k]) * s) for k in range(3))
-        d.polygon([(cx, cy), p, q], fill=c)
-    d.line(pts + [pts[0]], fill=(240, 250, 255), width=2)
-
-def planet(d, cx, cy, r, c1, c2, ring=True, t=0):
-    yy, xx = np.mgrid[-r:r, -r:r].astype(float)
-    dist = np.sqrt(xx ** 2 + yy ** 2) / r
-    light = np.clip(.62 - xx / r * .55 - yy / r * .25, .06, 1.15)
-    bands = .92 + .08 * np.sin(yy / r * 9 + 1.3)
-    base = np.array(c2, float)[None, None, :] + \
-        (np.array(c1, float) - np.array(c2, float))[None, None, :] * \
-        np.clip(1 - dist, 0, 1)[:, :, None]
-    sprite = np.clip(base * light[:, :, None] * bands[:, :, None], 0, 255)
-    alpha = np.clip((1 - dist) * r, 0, 1)
-    img = d._image
-    x0, y0 = int(cx - r), int(cy - r)
-    region = np.array(img.crop((x0, y0, x0 + 2 * r, y0 + 2 * r)), float)
-    if region.shape[:2] == sprite.shape[:2]:
-        img.paste(Image.fromarray(np.clip(
-            region * (1 - alpha[:, :, None]) + sprite * alpha[:, :, None],
-            0, 255).astype(np.uint8)), (x0, y0))
-    if ring:
-        for k, col in enumerate([(255, 220, 170), (190, 225, 255), (255, 170, 220)]):
-            rr = r * (1.45 + k * .22)
-            d.arc([cx - rr, cy - rr * .30, cx + rr, cy + rr * .30], 8, 172,
-                  fill=col, width=5 - k)
-            d.arc([cx - rr, cy - rr * .30, cx + rr, cy + rr * .30], 188, 352,
-                  fill=col, width=5 - k)
-
-def ridge(d, base_y, color, seed, amp=70):
-    r = random.Random(seed)
-    pts = [(x, base_y - abs(math.sin(x / 61 + seed)) * amp - r.uniform(0, 26))
-           for x in range(-20, W + 40, 36)]
-    d.polygon(pts + [(W + 20, H), (-20, H)], fill=color)
-    d.line(pts, fill=(150, 220, 255), width=2)
-    return pts
-
-def subtitle(img, text, y=872, size=25, color=(225, 242, 255)):
-    d = ImageDraw.Draw(img)
-    d.text((W / 2, y), text, font=font(size), fill=color, anchor="mm",
-           stroke_width=3, stroke_fill=(6, 4, 28))
-    return img
-
-def particles(d, t, n=46, color=(170, 235, 255)):
-    for i in range(n):
-        x = (i * 137.5 + t * (14 + i % 5 * 6)) % (W + 40) - 20
-        y = (i * 89.3 - t * (22 + i % 7 * 5)) % (H + 40) - 20
-        s = 1 + i % 3
-        d.ellipse([x, y, x + s, y + s], fill=color)
-
-# ---------- eight acts, one per still ----------
-def act1(t, gt):  # opening: traveller, ringed planet, title
-    img = SKIES[0].copy(); d = ImageDraw.Draw(img)
-    planet(d, 392, 300, 128, (255, 190, 150), (150, 80, 190), t=gt)
-    planet(d, 96, 168, 34, (170, 230, 255), (70, 110, 200), ring=False)
-    img = glow(img, lambda dd: rune_ring(dd, 270, 470, 150, gt * .25,
-                                         (120, 225, 255), 24))
-    d = ImageDraw.Draw(img)
-    rune_ring(d, 270, 470, 150, gt * .25, (190, 245, 255), 26)
-    ridge(d, 800, (12, 10, 44), 3, 90); ridge(d, 880, (8, 6, 32), 7, 60)
-    traveller(d, 270, 878, 300)
-    particles(d, gt)
-    if t > .18:
-        img = chrome_text(img, (270, 120), "ASTRAL AGE", 64)
-        subtitle(img, "A  N E W   A G E   O D Y S S E Y", 178, 21,
-                 (255, 214, 150))
-    return subtitle(img, "She crossed the violet dark alone.", 920, 24)
-
-def act2(t, gt):  # chrome gate of runes
-    img = SKIES[1].copy(); d = ImageDraw.Draw(img)
-    for sgn in (-1, 1):
-        x = 270 + sgn * 168
-        chrome_poly(d, [(x - 34, 850), (x - 26, 300), (x, 238), (x + 26, 300),
-                        (x + 34, 850)])
-    d.rectangle([86, 226, 454, 268], fill=(70, 100, 160),
-                outline=(235, 248, 255), width=2)
-    img = glow(img, lambda dd: (rune_ring(dd, 270, 520, 138, -gt * .3,
-                                          (110, 255, 225), 26),
-                                dd.ellipse([252, 502, 288, 538],
-                                           fill=(190, 255, 245))))
-    d = ImageDraw.Draw(img)
-    rune_ring(d, 270, 520, 138, -gt * .3, (180, 255, 238), 28)
-    ridge(d, 900, (8, 14, 40), 11, 44)
-    traveller(d, 270 - 120 + 240 * t, 918, 215, walk=gt * .5)
-    particles(d, gt, 36, (140, 255, 230))
-    return subtitle(img, "The Gate of Runes was waking.", 920, 24)
-
-def act3(t, gt):  # close-up: hood, star eyes, halo ring
-    img = SKIES[2].copy()
-    img = glow(img, lambda dd: rune_ring(dd, 270, 420, 238, gt * .18,
-                                         (255, 170, 235), 34, n=20))
-    d = ImageDraw.Draw(img)
-    rune_ring(d, 270, 420, 238, gt * .18, (255, 205, 248), 36, n=20)
-    planet(d, 452, 140, 46, (255, 170, 200), (140, 70, 180), ring=False)
-    traveller(d, 270, 1010, 640, cloak=(20, 10, 52), rim=(255, 190, 240))
-    particles(d, gt, 60, (255, 200, 245))
-    img = chrome_text(img, (270, 108), "THE STARWITCH", 44)
-    return subtitle(img, "Her eyes held two small stars.", 920, 24)
-
-def act4(t, gt):  # floating chrome pyramids, bridge of light
-    img = SKIES[3].copy(); d = ImageDraw.Draw(img)
-    spots = [(110, 250, 86), (420, 200, 64), (300, 380, 52), (120, 520, 44),
-             (440, 470, 74)]
-    for i, (x, y, s) in enumerate(spots):
-        bob = math.sin(gt * 1.4 + i * 1.7) * 12
-        chrome_poly(d, [(x, y - s + bob), (x + s * .8, y + s * .55 + bob),
-                        (x - s * .8, y + s * .55 + bob)])
-    img = glow(img, lambda dd: dd.line([40, 838, 500, 838],
-                                       fill=(150, 240, 255), width=7))
-    d = ImageDraw.Draw(img)
-    for x in range(60, 500, 44):
-        d.line([x, 838, x - 14, 900], fill=(90, 170, 220), width=2)
-    traveller(d, 90 + 360 * t, 840, 190, walk=gt * .55)
-    particles(d, gt)
-    return subtitle(img, "She walked the bridge of light.", 920, 24)
-
-def act5(t, gt):  # vortex portal, staff raised
-    img = SKIES[4].copy()
-    def vortex(dd):
-        for k in range(9):
-            r = 40 + k * 30
-            a0 = gt * (1.9 - k * .17) * 57 + k * 38
-            dd.arc([270 - r, 400 - r, 270 + r, 400 + r], a0, a0 + 265,
-                   fill=(255, 196 - k * 13, 110 + k * 17), width=11 - k // 2)
-        for i in range(26):
-            a = i * 2.4 + gt * .7
-            rr = 70 + (i * 37) % 215
-            x, y = 270 + math.cos(a) * rr, 400 + math.sin(a) * rr
-            dd.ellipse([x - 4, y - 4, x + 4, y + 4], fill=(255, 232, 190))
-        rune_ring(dd, 270, 400, 262, gt * .22, (255, 205, 140), 30, n=18)
-    img = glow(img, vortex, 11)
-    d = ImageDraw.Draw(img)
-    rune_ring(d, 270, 400, 262, gt * .22, (255, 228, 175), 32, n=18)
-    d.ellipse([238, 368, 302, 432], fill=(255, 244, 214))
-    ridge(d, 892, (16, 8, 40), 21, 58)
-    traveller(d, 270, 922, 290, raise_arm=min(1, t * 2.2))
-    particles(d, gt, 70, (255, 215, 160))
-    return subtitle(img, "\"Open,\" she told the sky.", 920, 24)
-
-def act6(t, gt):  # mirror lake, twin moons
-    img = SKIES[5].copy(); d = ImageDraw.Draw(img)
-    planet(d, 130, 210, 62, (210, 235, 255), (90, 130, 210), ring=False)
-    planet(d, 412, 150, 40, (255, 215, 180), (170, 110, 170), ring=False)
-    chrome_poly(d, [(270, 300), (322, 372), (270, 444), (218, 372)])
-    d.rectangle([0, 700, W, H], fill=(10, 26, 66))
-    for i in range(30):
-        y = 712 + i * 8.4
-        x = (i * 173 + int(gt * 26 * (1 + i % 3))) % W
-        d.line([x, y, x + 34 + i % 4 * 16, y],
-               fill=(110, 190, 240) if i % 3 else (255, 200, 170), width=2)
-    flip = img.crop((0, 430, W, 700)).transpose(Image.FLIP_TOP_BOTTOM)
-    img.paste(Image.blend(flip, Image.new("RGB", flip.size, (10, 26, 66)), .45),
-              (0, 700))
-    d = ImageDraw.Draw(img)
-    traveller(d, 270, 706, 238)
-    particles(d, gt, 30)
-    return subtitle(img, "The lake remembered her name.", 920, 24)
-
-def act7(t, gt):  # constellation serpent
-    img = SKIES[6].copy()
-    def serpent(dd):
-        pts = []
-        for i in range(90):
-            f = i / 89
-            x = 30 + f * 480
-            y = 330 + math.sin(f * 9.4 + gt * 1.8) * 118 - f * 90
-            pts.append((x, y))
-        for i, (x, y) in enumerate(pts):
-            s = 4 + 21 * math.sin(i / 89 * math.pi)
-            dd.ellipse([x - s, y - s, x + s, y + s],
-                       fill=(70, 200, 185) if i % 2 else (140, 245, 220))
-            if i % 5 == 0:
-                dd.arc([x - s, y - s, x + s, y + s], 200, 340,
-                       fill=(255, 236, 180), width=3)
-            if i % 9 == 4:
-                dd.polygon([(x, y - s), (x + 9, y - s - 26), (x + 18, y - s)],
-                           fill=(255, 205, 130))
-        hx, hy = pts[-1]
-        dd.polygon([(hx, hy - 30), (hx + 44, hy), (hx, hy + 30), (hx - 16, hy)],
-                   fill=(190, 255, 235))
-        dd.ellipse([hx + 12, hy - 12, hx + 24, hy], fill=(10, 30, 60))
-    img = glow(img, serpent, 7)
-    d = ImageDraw.Draw(img)
-    serpent(d)
-    ridge(d, 884, (10, 8, 42), 31, 76)
-    traveller(d, 180, 916, 262, raise_arm=.55)
-    particles(d, gt, 56, (170, 255, 225))
-    return subtitle(img, "The old serpent bowed to her.", 920, 24)
-
-def act8(t, gt):  # finale: chrome sun, spire, title card
-    img = SKIES[7].copy()
-    img = glow(img, lambda dd: (dd.ellipse([150, 190, 390, 430],
-                                           fill=(255, 205, 130)),
-                                rune_ring(dd, 270, 310, 196, -gt * .2,
-                                          (255, 220, 160), 28, n=18)), 13)
-    d = ImageDraw.Draw(img)
-    rune_ring(d, 270, 310, 196, -gt * .2, (255, 238, 195), 30, n=18)
-    chrome_poly(d, [(270, 560), (348, 960), (192, 960)])
-    traveller(d, 270, 566, 215, raise_arm=1.0)
-    particles(d, gt, 64, (255, 225, 175))
-    img = chrome_text(img, (270, 96), "ASTRAL AGE", 60)
-    subtitle(img, "E P I S O D E   I", 152, 22, (255, 220, 165))
-    return subtitle(img, "The journey begins at dawn.", 920, 24)
-
-ACTS = [act1, act2, act3, act4, act5, act6, act7, act8]
-
-# ---------- synth-pad score ----------
-def score(path):
-    sr = 44100
-    chords = [(110.0, 164.81, 261.63, 329.63),   # Am
-              (87.31, 130.81, 220.0, 261.63),    # F
-              (98.0, 146.83, 246.94, 293.66),    # G
-              (110.0, 164.81, 261.63, 392.0)]    # Am add9
-    total = int(sr * DUR)
-    out = np.zeros(total)
-    seg = DUR / 8
-    for i in range(8):
-        ch = chords[i % 4]
-        n = int(sr * seg)
-        tt = np.arange(n) / sr
-        env = np.minimum(1, tt / 1.6) * np.minimum(1, (seg - tt) / 1.6)
-        pad = sum(np.sin(2 * np.pi * f * tt + .6 * np.sin(2 * np.pi * .11 * tt))
-                  + .45 * np.sin(2 * np.pi * f * 2 * tt) for f in ch)
-        arp_notes = [ch[2] * 2, ch[3] * 2, ch[1] * 4, ch[2] * 4, ch[3] * 2]
-        arp = np.zeros(n)
-        for k in range(15):
-            st = int(k * .5 * sr)
-            ln = min(int(1.1 * sr), n - st)
-            if ln <= 0:
+                k = (t - t0) / max(t1 - t0, 1e-6)
+                grad[i, :] = [c0[c] + (c1[c] - c0[c]) * k for c in range(3)]
                 break
-            f = arp_notes[k % len(arp_notes)]
-            at = np.arange(ln) / sr
-            arp[st:st + ln] += (np.sin(2 * np.pi * f * at)
-                                + .3 * np.sin(2 * np.pi * f * 3 * at)) \
-                               * np.exp(-at * 3.2) * .5
-        bass = .8 * np.sin(2 * np.pi * ch[0] / 2 * tt)
-        out[i * n:(i + 1) * n] += (pad * .16 + arp * .22 + bass * .2) * env
-    out *= .82 / max(1e-6, np.abs(out).max())
-    fade = int(sr * 1.2)
-    out[:fade] *= np.linspace(0, 1, fade)
-    out[-fade:] *= np.linspace(1, 0, fade)
-    stereo = np.stack([out, np.roll(out, 613)], axis=1)
+    txt = Image.fromarray(grad).convert("RGBA")
+    txt.putalpha(mask)
+    glow = Image.new("RGBA", txt.size, (0, 0, 0, 0))
+    glow.paste((150, 70, 255, 255), (0, 0), mask)
+    glow = glow.filter(ImageFilter.GaussianBlur(18))
+    px, py = int(center[0] - txt.width / 2), int(center[1] - txt.height / 2)
+    base.alpha_composite(glow, (px, py))
+    base.alpha_composite(glow, (px, py))
+    shadow = Image.new("RGBA", txt.size, (0, 0, 0, 0))
+    shadow.paste((0, 0, 24, 230), (0, 0), mask)
+    base.alpha_composite(shadow.filter(ImageFilter.GaussianBlur(4)), (px + 5, py + 9))
+    base.alpha_composite(txt, (px, py))
+
+def caption(base, text, y, size=30, alpha=255, color=(235, 240, 255)):
+    f = ImageFont.truetype(FS, size)
+    lay = Image.new("RGBA", base.size, (0, 0, 0, 0))
+    d = ImageDraw.Draw(lay)
+    d.text((base.width // 2, y), text, font=f, fill=color + (alpha,),
+           anchor="mm", stroke_width=2, stroke_fill=(10, 0, 40, alpha))
+    glow = lay.filter(ImageFilter.GaussianBlur(6))
+    base.alpha_composite(glow)
+    base.alpha_composite(lay)
+
+# ---------- animated overlays ----------
+def make_stars(seed, count, max_r):
+    r = np.random.default_rng(seed)
+    return [(r.random() * W, r.random() * H, 0.6 + r.random() ** 2 * max_r,
+             90 + r.random() * 165, r.random() * 6.28) for _ in range(count)]
+
+STARS_FAR = make_stars(11, 260, 1.6)
+STARS_NEAR = make_stars(23, 130, 2.8)
+DUST = make_stars(37, 90, 3.4)
+
+def draw_stars(d, stars, t, drift, twinkle=True):
+    for x, y, rad, a, ph in stars:
+        yy = (y + t * drift) % H
+        aa = a * (0.65 + 0.35 * math.sin(t * 2.4 + ph)) if twinkle else a
+        d.ellipse([x - rad, yy - rad, x + rad, yy + rad],
+                  fill=(255, 255, 255, int(aa)))
+        if rad > 2.0:
+            L = rad * 4.5
+            d.line([x - L, yy, x + L, yy], fill=(200, 230, 255, int(aa * 0.5)))
+            d.line([x, yy - L, x, yy + L], fill=(200, 230, 255, int(aa * 0.5)))
+
+def rune_ring(base, center, rad, t, color=(255, 205, 110), alpha=200, n=28):
+    lay = Image.new("RGBA", base.size, (0, 0, 0, 0))
+    d = ImageDraw.Draw(lay)
+    cx, cy = center
+    for ring_r, wd, al in ((rad, 3, alpha), (rad * 0.88, 2, alpha * 2 // 3)):
+        d.ellipse([cx - ring_r, cy - ring_r, cx + ring_r, cy + ring_r],
+                  outline=color + (al,), width=wd)
+    for i in range(n):
+        a = t * 0.35 + i * 2 * math.pi / n
+        x, y = cx + math.cos(a) * rad * 0.94, cy + math.sin(a) * rad * 0.94
+        s = rad * 0.045
+        glyph = i % 4
+        if glyph == 0:
+            d.line([x, y - s, x, y + s], fill=color + (alpha,), width=3)
+            d.line([x, y - s, x + s * 0.8, y], fill=color + (alpha,), width=3)
+        elif glyph == 1:
+            d.polygon([(x, y - s), (x + s * 0.8, y + s), (x - s * 0.8, y + s)],
+                      outline=color + (alpha,), width=3)
+        elif glyph == 2:
+            d.ellipse([x - s * 0.6, y - s * 0.6, x + s * 0.6, y + s * 0.6],
+                      outline=color + (alpha,), width=3)
+        else:
+            d.line([x - s * 0.7, y + s, x, y - s, x + s * 0.7, y + s],
+                   fill=color + (alpha,), width=3)
+    base.alpha_composite(lay.filter(ImageFilter.GaussianBlur(1.2)))
+    base.alpha_composite(lay)
+
+def constellation_serpent(base, t):
+    lay = Image.new("RGBA", base.size, (0, 0, 0, 0))
+    d = ImageDraw.Draw(lay)
+    pts = []
+    for i in range(26):
+        x = 40 + i * (W - 80) / 25
+        y = 520 + math.sin(i * 0.55 + t * 0.7) * 210 + i * 8
+        pts.append((x, y))
+    d.line(pts, fill=(140, 240, 255, 210), width=5)
+    for i, (x, y) in enumerate(pts):
+        r = 11 if i % 5 == 0 else 6
+        d.ellipse([x - r, y - r, x + r, y + r], fill=(255, 255, 255, 235))
+        d.ellipse([x - r * 2.4, y - r * 2.4, x + r * 2.4, y + r * 2.4],
+                  outline=(140, 240, 255, 90), width=2)
+    hx, hy = pts[-1]
+    d.polygon([(hx, hy - 26), (hx + 40, hy), (hx, hy + 26), (hx - 14, hy)],
+              outline=(255, 215, 130, 230), width=4)
+    base.alpha_composite(lay.filter(ImageFilter.GaussianBlur(2)))
+    base.alpha_composite(lay)
+
+def chrome_grid(base, horizon=980):
+    lay = Image.new("RGBA", base.size, (0, 0, 0, 0))
+    d = ImageDraw.Draw(lay)
+    for i in range(15):
+        y = horizon + (i / 14) ** 2.1 * (H - horizon)
+        d.line([0, y, W, y], fill=(255, 80, 220, 130), width=2)
+    for i in range(-10, 11):
+        d.line([W / 2 + i * 34, horizon, W / 2 + i * 190, H],
+               fill=(80, 220, 255, 110), width=2)
+    base.alpha_composite(lay.filter(ImageFilter.GaussianBlur(1.5)))
+
+# ---------- scenes ----------
+# (image, camera: zoom0->zoom1, cx0->cx1, cy0->cy1, caption, overlay)
+def build_scenes():
+    hero, gate = asset("hero.jpg"), asset("gate.jpg")
+    portal, finale = asset("portal.jpg"), asset("finale.jpg")
+    face = crop_frac(hero, (0.02, 0.30, 0.98, 0.86))          # traveller close-up
+    city = crop_frac(finale, (0.0, 0.0, 1.0, 0.52))           # spire city / sun
+    planet = crop_frac(hero, (0.0, 0.0, 1.0, 0.42))           # ringed planet
+    lake = Image.new("RGB", (planet.width, planet.height * 2))
+    lake.paste(grade(planet, hue=0.05), (0, 0))
+    refl = grade(planet.transpose(Image.FLIP_TOP_BOTTOM), hue=0.08, bright=0.72)
+    lake.paste(refl.filter(ImageFilter.GaussianBlur(3)), (0, planet.height))
+    sky = crop_frac(finale, (0.0, 0.0, 1.0, 0.46))
+    serpent_bg = grade(sky, sat=0.82, bright=0.78)
+    return [
+        (hero,   (1.16, 1.02), (0.50, 0.50), (0.46, 0.50), "EPISODE ONE · THE STAR GATE", "title"),
+        (gate,   (1.02, 1.18), (0.50, 0.50), (0.52, 0.46), "THE GATE REMEMBERS HIS NAME", "ring"),
+        (face,   (1.20, 1.04), (0.50, 0.50), (0.44, 0.50), "EYES FULL OF CONSTELLATIONS", "none"),
+        (city,   (1.04, 1.20), (0.42, 0.58), (0.50, 0.46), "THE CHROME CITY OF VEYRA", "grid"),
+        (portal, (1.18, 1.03), (0.50, 0.50), (0.44, 0.50), "HE CALLS THE VORTEX DOWN", "ring"),
+        (lake,   (1.03, 1.16), (0.58, 0.42), (0.50, 0.54), "THE RINGED WORLD, MIRRORED", "grid"),
+        (serpent_bg, (1.15, 1.03), (0.50, 0.50), (0.40, 0.48), "THE SERPENT OF STARS AWAKENS", "serpent"),
+        (finale, (1.20, 1.02), (0.50, 0.50), (0.46, 0.50), "TO BE CONTINUED", "finale"),
+    ]
+
+SCENES_DATA = None
+VIGNETTE = None
+
+def vignette():
+    global VIGNETTE
+    if VIGNETTE is None:
+        yy, xx = np.mgrid[0:H, 0:W]
+        d = ((xx / W - 0.5) ** 2 + (yy / H - 0.5) ** 2) * 2.4
+        VIGNETTE = np.clip(1 - d ** 1.6 * 0.55, 0.45, 1).astype(np.float32)
+    return VIGNETTE
+
+def ease(p):
+    return p * p * (3 - 2 * p)
+
+def render_frame(t):
+    global SCENES_DATA
+    if SCENES_DATA is None:
+        SCENES_DATA = build_scenes()
+    idx = min(SCENES - 1, int(t // SEG))
+    p = ease(min(1.0, (t - idx * SEG) / SEG))
+    img, (z0, z1), (cx0, cx1), (cy0, cy1), cap, overlay = SCENES_DATA[idx]
+    zoom = z0 + (z1 - z0) * p
+    cx, cy = cx0 + (cx1 - cx0) * p, cy0 + (cy1 - cy0) * p
+    iw, ih = img.size
+    cw = iw / zoom
+    ch = cw * H / W
+    if ch > ih:
+        ch, cw = ih, ih * W / H
+    x0 = min(max(cx * iw - cw / 2, 0), iw - cw)
+    y0 = min(max(cy * ih - ch / 2, 0), ih - ch)
+    frame = img.crop((int(x0), int(y0), int(x0 + cw), int(y0 + ch)))
+    frame = frame.resize((W, H), Image.LANCZOS).convert("RGBA")
+
+    lay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    d = ImageDraw.Draw(lay)
+    draw_stars(d, STARS_FAR, t, drift=6)
+    draw_stars(d, STARS_NEAR, t, drift=16)
+    for x, y, rad, a, ph in DUST:      # rising light-dust
+        yy = (y - t * 42) % H
+        xx = x + math.sin(t * 0.9 + ph) * 22
+        d.ellipse([xx - rad, yy - rad, xx + rad, yy + rad],
+                  fill=(255, 220, 170, int(a * 0.55)))
+    frame.alpha_composite(lay)
+
+    if overlay == "ring":
+        rune_ring(frame, (W // 2, 560), 300 + 14 * math.sin(t * 1.4), t)
+    elif overlay == "serpent":
+        constellation_serpent(frame, t)
+    elif overlay == "grid":
+        chrome_grid(frame)
+    if overlay in ("title", "finale"):
+        chrome_text(frame, (W // 2, 205), "ASTRAL", 118)
+        chrome_text(frame, (W // 2, 330), "AGE", 118)
+        caption(frame, "A  N E W   A G E   S P A C E   F A N T A S Y", 428, 25,
+                color=(255, 215, 150))
+
+    cap_a = int(255 * min(1.0, p * 5, (1 - p) * 5 + 0.25))
+    caption(frame, cap, H - 92, 31, alpha=max(0, min(255, cap_a)))
+
+    # transition: rune-flash at scene boundaries
+    local = t - idx * SEG
+    flash = 0.0
+    if local < 0.45:
+        flash = (1 - local / 0.45) ** 2
+    if flash > 0.01:
+        rune_ring(frame, (W // 2, H // 2), 120 + (1 - flash) * 520, t,
+                  color=(190, 240, 255), alpha=int(230 * flash))
+        white = Image.new("RGBA", (W, H), (235, 225, 255, int(120 * flash)))
+        frame.alpha_composite(white)
+
+    arr = np.asarray(frame.convert("RGB")).astype(np.float32)
+    arr *= vignette()[..., None]
+    grain = np.random.default_rng(int(t * FPS) + 7).normal(0, 3.0, (H, W, 1))
+    arr = np.clip(arr + grain, 0, 255).astype(np.uint8)
+    arr[..., 0] = np.roll(arr[..., 0], 2, axis=1)   # chromatic fringe
+    arr[..., 2] = np.roll(arr[..., 2], -2, axis=1)
+    return arr
+
+# ---------- synthesized score ----------
+def synth_audio(path):
+    sr = 44100
+    n = int(sr * DUR)
+    t = np.arange(n) / sr
+    out = np.zeros(n, np.float64)
+    # Am - F - C - G pads, one chord per scene pair, detuned saw-ish stack
+    chords = [[110.0, 220.0, 261.63, 329.63], [87.31, 174.61, 220.0, 261.63],
+              [130.81, 196.0, 261.63, 329.63], [98.0, 196.0, 246.94, 293.66]]
+    for ci, chord in enumerate(chords):
+        seg = slice(int(ci * 15 * sr), int((ci + 1) * 15 * sr))
+        tt = t[seg] - ci * 15
+        env = np.minimum(1, tt / 2.5) * np.minimum(1, (15 - tt) / 2.5)
+        for f in chord:
+            for det in (-0.15, 0.0, 0.15):
+                ph = 2 * np.pi * f * (1 + det / 100) * tt
+                out[seg] += (np.sin(ph) + 0.35 * np.sin(2 * ph) +
+                             0.15 * np.sin(3 * ph)) * env * 0.055
+    # bell arpeggio
+    scale = [440.0, 523.25, 659.25, 783.99, 880.0, 659.25, 523.25, 587.33]
+    step = 0.75
+    for i in range(int(DUR / step)):
+        f = scale[i % len(scale)] * (2 if i % 16 >= 12 else 1)
+        s0 = int(i * step * sr)
+        ln = int(1.6 * sr)
+        tt = np.arange(min(ln, n - s0)) / sr
+        out[s0:s0 + len(tt)] += (np.sin(2 * np.pi * f * tt) +
+                                 0.4 * np.sin(2 * np.pi * f * 2.76 * tt)) \
+            * np.exp(-tt * 2.6) * 0.11
+    # sub pulse heartbeat
+    for i in range(int(DUR / 1.5)):
+        s0 = int(i * 1.5 * sr)
+        ln = int(0.5 * sr)
+        tt = np.arange(min(ln, n - s0)) / sr
+        out[s0:s0 + len(tt)] += np.sin(2 * np.pi * 55 * tt) * np.exp(-tt * 7) * 0.20
+    # whoosh at each transition
+    rngn = np.random.default_rng(5)
+    noise = rngn.normal(0, 1, n)
+    noise = np.convolve(noise, np.ones(240) / 240, mode="same")
+    for i in range(1, SCENES):
+        s0 = int((i * SEG - 0.4) * sr)
+        ln = int(0.8 * sr)
+        tt = np.arange(min(ln, n - s0)) / sr
+        out[s0:s0 + len(tt)] += noise[s0:s0 + len(tt)] * np.sin(np.pi * tt / 0.8) ** 2 * 0.5
+    fade = np.minimum(1, np.minimum(t / 1.5, (DUR - t) / 2.0))
+    out = np.clip(out * fade, -0.92, 0.92)
+    pcm = (out * 32767).astype(np.int16)
+    stereo = np.repeat(pcm[:, None], 2, axis=1)
     with wave.open(path, "wb") as wf:
         wf.setnchannels(2); wf.setsampwidth(2); wf.setframerate(sr)
-        wf.writeframes((stereo * 32767).astype(np.int16).tobytes())
+        wf.writeframes(stereo.tobytes())
 
-# ---------- render ----------
 def main():
-    wav = os.path.join(HERE, "score.wav")
-    score(wav)
-    out_mp4 = os.path.join(HERE, "video.mp4")
+    wav = os.path.join(ROOT, "_score.wav")
+    synth_audio(wav)
+    out = os.path.join(ROOT, "video.mp4")
     cmd = ["ffmpeg", "-v", "error", "-y",
            "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}",
            "-r", str(FPS), "-i", "-", "-i", wav,
-           "-vf", "scale=720:1280:flags=lanczos,format=yuv420p",
-           "-c:v", "libx264", "-preset", "medium", "-crf", "19",
-           "-c:a", "aac", "-b:a", "160k", "-shortest",
-           "-movflags", "+faststart", out_mp4]
+           "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "25",
+           "-preset", "medium", "-c:a", "aac", "-b:a", "160k",
+           "-t", str(DUR), "-movflags", "+faststart", out]
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
-    frames = FPS * DUR
-    per = frames // 8
-    for fr in range(frames):
-        act = min(7, fr // per)
-        local = (fr - act * per) / per
-        img = ACTS[act](local, fr / FPS)
-        # gentle crossfade into the next act
-        if local > .93 and act < 7:
-            nxt = ACTS[act + 1](0.0, fr / FPS)
-            img = Image.blend(img, nxt, (local - .93) / .07 * .85)
-        if fr < FPS // 2:
-            img = Image.blend(Image.new("RGB", (W, H)), img, fr / (FPS // 2))
-        proc.stdin.write(img.tobytes())
-        if fr % 150 == 0:
-            print(f"frame {fr}/{frames}", flush=True)
+    total = int(DUR * FPS)
+    for i in range(total):
+        proc.stdin.write(render_frame(i / FPS).tobytes())
+        if i % 240 == 0:
+            print(f"frame {i}/{total}", flush=True)
     proc.stdin.close()
     proc.wait()
     os.remove(wav)
-    print(out_mp4)
-    return 0
+    print(out)
 
 if __name__ == "__main__":
-    sys.exit(main())
+    main()
